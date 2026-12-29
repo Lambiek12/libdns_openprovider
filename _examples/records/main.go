@@ -1,9 +1,11 @@
-// records demonstrate listing, reading, creating, updating, and deleting
-// A, CNAME, MX, and wildcard A records with OpenProvider.
+// records demonstrates listing, reading, creating, updating, and deleting
+// A, CNAME, MX, and wildcard A records with Openprovider.
 //
-// Run it with:
+// Set OPENPROVIDER_USERNAME and OPENPROVIDER_PASSWORD in the environment.
+// The provider also reads OPENPROVIDER_IP if set. Replace the zone constant
+// with a zone you control that is safe to modify, then run
 //
-//	OPENPROVIDER_USERNAME=... OPENPROVIDER_PASSWORD=... go run ./_examples/records
+//	go run ./_examples/records
 package main
 
 import (
@@ -12,7 +14,7 @@ import (
 	"fmt"
 	"log"
 	"net/netip"
-	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,11 +38,7 @@ func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	provider := &openprovider.Provider{
-		Username: os.Getenv("OPENPROVIDER_USERNAME"),
-		Password: os.Getenv("OPENPROVIDER_PASSWORD"),
-		IP:       os.Getenv("OPENPROVIDER_IP"),
-	}
+	provider := &openprovider.Provider{}
 
 	// List records and zones before mutating anything.
 	zones, err := provider.ListZones(ctx)
@@ -63,7 +61,7 @@ func run() error {
 	}
 
 	// MX names must be ordinary hostnames, unlike ACME TXT labels they cannot
-	// use an underscore prefix with OpenProvider.
+	// use an underscore prefix with Openprovider.
 	prefix := "libdns-record-test-" + strings.ToLower(guid[:8])
 
 	aName := prefix + "-a"
@@ -78,15 +76,22 @@ func run() error {
 		libdns.Address{Name: wildcardName, IP: netip.MustParseAddr("192.0.2.11"), TTL: recordTTL},
 	}
 
-	// An empty value in a libdns.RR is a wildcard selector for DeleteRecords:
-	// delete every record matching the name and type, regardless of its value.
-	cleanup := []libdns.Record{
-		libdns.RR{Name: aName, Type: "A"},
-		libdns.RR{Name: cnameName, Type: "CNAME"},
-		libdns.RR{Name: mxName, Type: "MX"},
-		libdns.RR{Name: wildcardName, Type: "A"},
+	for _, existing := range records {
+		for _, candidate := range created {
+			if strings.EqualFold(existing.RR().Name, candidate.RR().Name) {
+				return fmt.Errorf("record name %q already in use", candidate.RR().Name)
+			}
+		}
 	}
-	cleanupNeeded := false
+	updated := []libdns.Record{
+		libdns.Address{Name: aName, IP: netip.MustParseAddr("192.0.2.12"), TTL: recordTTL},
+		libdns.CNAME{Name: cnameName, Target: "www.example.com.", TTL: recordTTL},
+		libdns.MX{Name: mxName, Preference: 20, Target: mxTarget, TTL: recordTTL},
+		libdns.Address{Name: wildcardName, IP: netip.MustParseAddr("192.0.2.13"), TTL: recordTTL},
+	}
+	// A write can succeed even when its response is lost. Match only our values.
+	cleanup := slices.Concat(created, updated)
+	cleanupNeeded := true
 	defer func() {
 		if !cleanupNeeded {
 			return
@@ -109,18 +114,9 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("append records: %w", err)
 	}
-	cleanupNeeded = true
 	log.Printf("AppendRecords: created %d record(s) under %s", len(added), prefix)
 	pause("after AppendRecords")
 
-	// Update every record, including the wildcard record. SetRecords sends
-	// OpenProvider's original_record/record update pairs.
-	updated := []libdns.Record{
-		libdns.Address{Name: aName, IP: netip.MustParseAddr("192.0.2.12"), TTL: recordTTL},
-		libdns.CNAME{Name: cnameName, Target: "www.example.com.", TTL: recordTTL},
-		libdns.MX{Name: mxName, Preference: 20, Target: mxTarget, TTL: recordTTL},
-		libdns.Address{Name: wildcardName, IP: netip.MustParseAddr("192.0.2.13"), TTL: recordTTL},
-	}
 	if _, err := provider.SetRecords(ctx, zone, updated); err != nil {
 		return fmt.Errorf("set records: %w", err)
 	}
@@ -150,7 +146,7 @@ func findMXTarget(records []libdns.Record) string {
 		}
 	}
 
-	// This is a valid OpenProvider nameserver hostname as fallback
+	// This is a valid Openprovider nameserver hostname as fallback
 	return "ns1.openprovider.eu"
 }
 

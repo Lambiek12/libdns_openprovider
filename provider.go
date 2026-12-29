@@ -1,4 +1,4 @@
-// Package openprovider implements the libdns interfaces for OpenProvider DNS.
+// Package openprovider implements the libdns interfaces for Openprovider DNS.
 package openprovider
 
 import (
@@ -7,35 +7,43 @@ import (
 	"sync"
 
 	"github.com/libdns/libdns"
+	"github.com/libdns/openprovider/client"
+	"github.com/libdns/openprovider/internal/gate"
 )
 
-// Provider facilitates DNS record manipulation with OpenProvider.
+// Provider facilitates DNS record manipulation with Openprovider.
 type Provider struct {
-	// Username is the OpenProvider account username used for login.
+	// Username is the Openprovider account username used for login.
 	Username string `json:"username,omitempty"`
 
-	// Password is the OpenProvider account password used for login.
+	// Password is the Openprovider account password used for login.
 	Password string `json:"password,omitempty"`
 
-	// IP is the source IP sent to OpenProvider during login. The default is 0.0.0.0.
+	// IP is the source IP sent to Openprovider during login. The default is 0.0.0.0.
 	IP string `json:"ip,omitempty"`
 
-	// APIURL optionally overrides the OpenProvider API endpoint.
+	// APIURL optionally overrides the Openprovider API endpoint.
 	APIURL string `json:"api_url,omitempty"`
 
-	clientOnce sync.Once
-	apiClient  *Client
-	gate       operationGate
+	// UserAgent defaults to "libdns_openprovider".
+	UserAgent string `json:"user_agent,omitempty"`
+	// MaxAttempts limits read and login attempts to 1-10. Zero defaults to three.
+	MaxAttempts int `json:"max_attempts,omitempty"`
+	// TimeoutSeconds overrides the per-attempt HTTP timeout in seconds.
+	TimeoutSeconds int `json:"timeout_seconds,omitempty"`
+	clientOnce     sync.Once
+	apiClient      dnsClient
+	gate           gate.Gate
 }
 
 // GetRecords lists all records in zone. Record names are returned relative to
 // zone, as required by libdns.
 func (p *Provider) GetRecords(ctx context.Context, zone string) ([]libdns.Record, error) {
-	if err := p.gate.acquire(ctx); err != nil {
+	if err := p.gate.Acquire(ctx); err != nil {
 		return nil, err
 	}
 
-	defer p.gate.release()
+	defer p.gate.Release()
 
 	z, err := p.client().GetZone(ctx, zone)
 	if err != nil {
@@ -45,13 +53,13 @@ func (p *Provider) GetRecords(ctx context.Context, zone string) ([]libdns.Record
 	return fromAPIRecords(z.Name, z.Records)
 }
 
-// ListZones returns all DNS zones available to the OpenProvider account.
+// ListZones returns all DNS zones available to the Openprovider account.
 func (p *Provider) ListZones(ctx context.Context) ([]libdns.Zone, error) {
-	if err := p.gate.acquire(ctx); err != nil {
+	if err := p.gate.Acquire(ctx); err != nil {
 		return nil, err
 	}
 
-	defer p.gate.release()
+	defer p.gate.Release()
 
 	zones, err := p.client().ListZones(ctx)
 	if err != nil {
@@ -68,11 +76,11 @@ func (p *Provider) ListZones(ctx context.Context) ([]libdns.Zone, error) {
 
 // AppendRecords adds records to zone without changing existing records.
 func (p *Provider) AppendRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
-	if err := p.gate.acquire(ctx); err != nil {
+	if err := p.gate.Acquire(ctx); err != nil {
 		return nil, err
 	}
 
-	defer p.gate.release()
+	defer p.gate.Release()
 
 	apiRecords, err := toAPIRecords(zone, records)
 	if err != nil {
@@ -83,21 +91,26 @@ func (p *Provider) AppendRecords(ctx context.Context, zone string, records []lib
 		return []libdns.Record{}, nil
 	}
 
-	if err := p.client().UpdateRecords(ctx, zone, RecordUpdates{Add: apiRecords}); err != nil {
+	result, err := fromAPIRecords(zone, apiRecords)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := p.client().UpdateRecords(ctx, zone, client.RecordUpdates{Add: apiRecords}); err != nil {
 		return nil, fmt.Errorf("append records to zone %q: %w", zone, err)
 	}
 
-	return fromAPIRecords(zone, apiRecords)
+	return result, nil
 }
 
 // SetRecords replaces the RRsets identified by records, leaving other RRsets
 // untouched.
 func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
-	if err := p.gate.acquire(ctx); err != nil {
+	if err := p.gate.Acquire(ctx); err != nil {
 		return nil, err
 	}
 
-	defer p.gate.release()
+	defer p.gate.Release()
 
 	current, err := p.client().GetZone(ctx, zone)
 	if err != nil {
@@ -109,73 +122,38 @@ func (p *Provider) SetRecords(ctx context.Context, zone string, records []libdns
 		return nil, fmt.Errorf("prepare records for zone %q: %w", zone, err)
 	}
 
-	var remove, add []APIRecord
-	var updates []RecordUpdate
-	usedOld := make([]bool, len(current.Records))
-	usedRequested := make([]bool, len(requested))
-
-	for i, want := range requested {
-		for j, old := range current.Records {
-			if usedOld[j] || !sameSet(old, want) {
-				continue
-			}
-
-			if containsRecord([]APIRecord{old}, want) {
-				usedOld[j] = true
-				usedRequested[i] = true
-				break
-			}
-
-			updates = append(updates, RecordUpdate{OriginalRecord: old, Record: want})
-			usedOld[j] = true
-			usedRequested[i] = true
-			break
-		}
+	changes := reconcile(current.Records, requested)
+	result, err := fromAPIRecords(zone, requested)
+	if err != nil {
+		return nil, err
 	}
 
-	for i, old := range current.Records {
-		if !usedOld[i] {
-			for _, want := range requested {
-				if sameSet(old, want) {
-					remove = append(remove, old)
-					break
-				}
-			}
-		}
-	}
-
-	for i, want := range requested {
-		if !usedRequested[i] {
-			add = append(add, want)
-		}
-	}
-
-	if err := p.client().UpdateRecords(ctx, zone, RecordUpdates{Add: add, Remove: remove, Update: updates}); err != nil {
+	if err := p.client().UpdateRecords(ctx, zone, changes); err != nil {
 		return nil, fmt.Errorf("set records in zone %q: %w", zone, err)
 	}
 
-	return fromAPIRecords(zone, requested)
+	return result, nil
 }
 
 // DeleteRecords deletes records matching libdns's wildcard field semantics.
 func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []libdns.Record) ([]libdns.Record, error) {
-	if err := p.gate.acquire(ctx); err != nil {
+	if err := p.gate.Acquire(ctx); err != nil {
 		return nil, err
 	}
 
-	defer p.gate.release()
+	defer p.gate.Release()
 
 	current, err := p.client().GetZone(ctx, zone)
 	if err != nil {
 		return nil, fmt.Errorf("read records for zone %q: %w", zone, err)
 	}
 
-	wanted, err := toAPIRecords(zone, records)
+	wanted, err := deleteFilters(zone, records)
 	if err != nil {
-		return nil, fmt.Errorf("prepare records for zone %q: %w", zone, err)
+		return nil, err
 	}
 
-	var remove []APIRecord
+	var remove []client.APIRecord
 	for _, old := range current.Records {
 		for _, want := range wanted {
 			if matchesDelete(old, want) {
@@ -185,11 +163,16 @@ func (p *Provider) DeleteRecords(ctx context.Context, zone string, records []lib
 		}
 	}
 
-	if err := p.client().UpdateRecords(ctx, zone, RecordUpdates{Remove: remove}); err != nil {
+	result, err := fromAPIRecords(zone, remove)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := p.client().UpdateRecords(ctx, zone, client.RecordUpdates{Remove: remove}); err != nil {
 		return nil, fmt.Errorf("delete records from zone %q: %w", zone, err)
 	}
 
-	return fromAPIRecords(zone, remove)
+	return result, nil
 }
 
 var (

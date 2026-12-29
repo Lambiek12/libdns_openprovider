@@ -1,6 +1,6 @@
-package openprovider
+package client
 
-// APIRecord is the OpenProvider representation of a DNS record.
+// APIRecord is the Openprovider representation of a DNS record.
 type APIRecord struct {
 	Name  string `json:"name"`  // Name is the fully qualified record name.
 	Prio  int    `json:"prio"`  // Prio is the MX or SRV priority.
@@ -9,7 +9,7 @@ type APIRecord struct {
 	Value string `json:"value"` // Value is the provider-formatted record data.
 }
 
-// Zone is the OpenProvider representation of a DNS zone.
+// Zone is the Openprovider representation of a DNS zone.
 type Zone struct {
 	ID      int         `json:"id"`      // ID is the provider zone identifier.
 	Name    string      `json:"name"`    // Name is the zone name.
@@ -24,7 +24,7 @@ type RecordUpdates struct {
 	Update  []RecordUpdate `json:"update,omitempty"`  // Update contains record changes.
 }
 
-// RecordUpdate describes one OpenProvider record replacement.
+// RecordUpdate describes one Openprovider record replacement.
 type RecordUpdate struct {
 	OriginalRecord APIRecord `json:"original_record"` // OriginalRecord is the existing record.
 	Record         APIRecord `json:"record"`          // Record is the desired record.

@@ -1,9 +1,11 @@
-// acme-txt demonstrates all operations implemented by the OpenProvider
+// acme-txt demonstrates all operations implemented by the Openprovider
 // provider against the example zone.
 //
-// Run it with:
+// Set OPENPROVIDER_USERNAME and OPENPROVIDER_PASSWORD in the environment.
+// The provider also reads OPENPROVIDER_IP if set. Replace the zone constant
+// with a zone you control that is safe to modify, then run
 //
-//	OPENPROVIDER_USERNAME=... OPENPROVIDER_PASSWORD=... go run ./_examples/acme-txt
+//	go run ./_examples/acme-txt
 //
 // The example creates a unique TXT record, pauses after each mutation so it
 // can be inspected manually, and removes the record before it exits.
@@ -14,7 +16,6 @@ import (
 	"crypto/rand"
 	"fmt"
 	"log"
-	"os"
 	"strings"
 	"time"
 
@@ -37,11 +38,7 @@ func run() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	provider := &openprovider.Provider{
-		Username: os.Getenv("OPENPROVIDER_USERNAME"),
-		Password: os.Getenv("OPENPROVIDER_PASSWORD"),
-		IP:       os.Getenv("OPENPROVIDER_IP"),
-	}
+	provider := &openprovider.Provider{}
 
 	// ListZones
 	zones, err := provider.ListZones(ctx)
@@ -74,9 +71,16 @@ func run() error {
 		Text: guid,
 	}
 
-	// If a later operation fails, attempt to remove the record before exiting.
-	cleanupNeeded := false
-	cleanupRecord := libdns.RR{Name: record.Name, Type: "TXT"}
+	for _, existing := range records {
+		if strings.EqualFold(existing.RR().Name, record.Name) {
+			return fmt.Errorf("record name %q already in use", record.Name)
+		}
+	}
+	replacement := record
+	replacement.Text = guid + "-modified"
+	// An append can succeed even when its response is lost.
+	cleanupNeeded := true
+	cleanup := []libdns.Record{record, replacement}
 	defer func() {
 		if !cleanupNeeded {
 			return
@@ -84,10 +88,10 @@ func run() error {
 
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanupCancel()
-		if _, cleanupErr := provider.DeleteRecords(cleanupCtx, zone, []libdns.Record{cleanupRecord}); cleanupErr != nil {
+		if _, cleanupErr := provider.DeleteRecords(cleanupCtx, zone, cleanup); cleanupErr != nil {
 			log.Printf("cleanup failed for %s: %v", record.Name, cleanupErr)
 		} else {
-			log.Printf("cleanup: deleted %s", record.Name)
+			log.Printf("cleanup completed for %s", record.Name)
 		}
 	}()
 
@@ -96,13 +100,11 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("append record: %w", err)
 	}
-	cleanupNeeded = true
 	log.Printf("AppendRecords: added %s TXT %q", record.Name, added[0].RR().Data)
 	pause("after AppendRecords")
 
 	// SetRecords replaces the TXT RRset for this name with the modified value.
-	record.Text = guid + "-modified"
-	modified, err := provider.SetRecords(ctx, zone, []libdns.Record{record})
+	modified, err := provider.SetRecords(ctx, zone, []libdns.Record{replacement})
 	if err != nil {
 		return fmt.Errorf("set record: %w", err)
 	}
@@ -110,7 +112,7 @@ func run() error {
 	pause("after SetRecords")
 
 	// DeleteRecords removes the record created by this example.
-	deleted, err := provider.DeleteRecords(ctx, zone, []libdns.Record{cleanupRecord})
+	deleted, err := provider.DeleteRecords(ctx, zone, cleanup)
 	if err != nil {
 		return fmt.Errorf("delete record: %w", err)
 	}

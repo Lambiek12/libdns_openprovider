@@ -7,23 +7,24 @@ import (
 	"time"
 
 	"github.com/libdns/libdns"
+	"github.com/libdns/openprovider/client"
 )
 
-func toAPIRecords(zone string, records []libdns.Record) ([]APIRecord, error) {
-	result := make([]APIRecord, 0, len(records))
+func toAPIRecords(zone string, records []libdns.Record) ([]client.APIRecord, error) {
+	result := make([]client.APIRecord, 0, len(records))
 	for _, record := range records {
 		rr := record.RR()
 		if rr.Name == "" {
 			return nil, fmt.Errorf("record name cannot be empty")
 		}
 
-		apiRecord := APIRecord{
+		apiRecord := client.APIRecord{
 			Name:  strings.TrimSuffix(libdns.AbsoluteName(rr.Name, zone), "."),
 			TTL:   int(rr.TTL / time.Second),
 			Type:  strings.ToUpper(rr.Type),
 			Value: rr.Data,
 		}
-		if apiRecord.Type == "TXT" && (rr.Data != "" || isTXTRecord(record)) {
+		if apiRecord.Type == "TXT" {
 			apiRecord.Value = strconv.Quote(rr.Data)
 		}
 
@@ -37,20 +38,23 @@ func toAPIRecords(zone string, records []libdns.Record) ([]APIRecord, error) {
 	return result, nil
 }
 
-func isTXTRecord(record libdns.Record) bool {
-	switch record.(type) {
-	case libdns.TXT, *libdns.TXT:
-		return true
-	default:
-		return false
+func relativeName(name, zone string) string {
+	name = strings.TrimSuffix(name, ".")
+	zone = strings.TrimSuffix(zone, ".")
+	if strings.EqualFold(name, zone) {
+		return "@"
 	}
+	if i := len(name) - len(zone) - 1; i >= 0 && name[i] == '.' && strings.EqualFold(name[i+1:], zone) {
+		return name[:i]
+	}
+	return name
 }
 
-func fromAPIRecords(zone string, records []APIRecord) ([]libdns.Record, error) {
+func fromAPIRecords(zone string, records []client.APIRecord) ([]libdns.Record, error) {
 	result := make([]libdns.Record, 0, len(records))
 	for _, record := range records {
 		rr := libdns.RR{
-			Name: libdns.RelativeName(record.Name, zone),
+			Name: relativeName(record.Name, zone),
 			TTL:  time.Duration(record.TTL) * time.Second,
 			Type: strings.ToUpper(record.Type),
 			Data: recordValue(record),
@@ -68,7 +72,7 @@ func fromAPIRecords(zone string, records []APIRecord) ([]libdns.Record, error) {
 	return result, nil
 }
 
-func recordValue(record APIRecord) string {
+func recordValue(record client.APIRecord) string {
 	value := joinPriority(record)
 	if strings.EqualFold(record.Type, "TXT") {
 		if unquoted, err := strconv.Unquote(value); err == nil {
@@ -79,17 +83,7 @@ func recordValue(record APIRecord) string {
 	return value
 }
 
-func normalizeAPIRecord(record *APIRecord, zone string) {
-	if !strings.EqualFold(record.Name, zone) && !strings.HasSuffix(strings.ToLower(record.Name), "."+strings.ToLower(zone)) {
-		record.Name = strings.TrimSuffix(libdns.AbsoluteName(record.Name, zone), ".")
-	}
-
-	if strings.EqualFold(record.Type, "TXT") {
-		record.Value = strconv.Quote(recordValue(*record))
-	}
-}
-
-func splitPriority(record *APIRecord) error {
+func splitPriority(record *client.APIRecord) error {
 	typeName := strings.ToUpper(record.Type)
 	if typeName != "MX" && typeName != "SRV" {
 		return nil
@@ -111,7 +105,7 @@ func splitPriority(record *APIRecord) error {
 	return nil
 }
 
-func joinPriority(record APIRecord) string {
+func joinPriority(record client.APIRecord) string {
 	typeName := strings.ToUpper(record.Type)
 	if typeName == "MX" || typeName == "SRV" {
 		return strconv.Itoa(record.Prio) + " " + record.Value
@@ -120,26 +114,44 @@ func joinPriority(record APIRecord) string {
 	return record.Value
 }
 
-func sameSet(a, b APIRecord) bool {
+// Preserve the API's original spelling for updates and removals.
+// A single dot represents a null MX and must remain distinct from an empty target.
+func equalTarget(kind, a, b string) bool {
+	if !strings.EqualFold(kind, "MX") || a == "." || b == "." {
+		return a == b
+	}
+	return strings.EqualFold(strings.TrimSuffix(a, "."), strings.TrimSuffix(b, "."))
+}
+
+func matchesData(record client.APIRecord, data string) bool {
+	if !strings.EqualFold(record.Type, "MX") {
+		return recordValue(record) == data
+	}
+	preference, target, ok := strings.Cut(data, " ")
+	return ok && preference == strconv.Itoa(record.Prio) && equalTarget(record.Type, record.Value, target)
+}
+
+func sameSet(a, b client.APIRecord) bool {
 	return strings.EqualFold(a.Name, b.Name) && strings.EqualFold(a.Type, b.Type)
 }
 
-func containsRecord(records []APIRecord, want APIRecord) bool {
-	for _, record := range records {
-		if strings.EqualFold(record.Name, want.Name) &&
-			strings.EqualFold(record.Type, want.Type) &&
-			record.TTL == want.TTL && record.Value == want.Value && record.Prio == want.Prio {
-			return true
+// Compare deletion filters in libdns form so empty fields stay wildcards.
+func deleteFilters(zone string, records []libdns.Record) ([]libdns.RR, error) {
+	filters := make([]libdns.RR, 0, len(records))
+	for _, rec := range records {
+		rr := rec.RR()
+		if rr.Name == "" {
+			return nil, fmt.Errorf("delete record name cannot be empty")
 		}
+		rr.Name = strings.TrimSuffix(libdns.AbsoluteName(rr.Name, zone), ".")
+		filters = append(filters, rr)
 	}
-
-	return false
+	return filters, nil
 }
 
-func matchesDelete(a, b APIRecord) bool {
+func matchesDelete(a client.APIRecord, b libdns.RR) bool {
 	return strings.EqualFold(a.Name, b.Name) &&
 		(b.Type == "" || strings.EqualFold(a.Type, b.Type)) &&
-		(b.TTL == 0 || a.TTL == b.TTL) &&
-		(b.Value == "" || a.Value == b.Value) &&
-		(b.Value == "" || b.Prio == a.Prio)
+		(b.TTL == 0 || time.Duration(a.TTL)*time.Second == b.TTL) &&
+		(b.Data == "" || matchesData(a, b.Data))
 }

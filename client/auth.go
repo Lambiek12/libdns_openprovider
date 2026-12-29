@@ -1,39 +1,11 @@
-package openprovider
+package client
 
 import (
 	"context"
 	"fmt"
 	"net/http"
-	"os"
+	"time"
 )
-
-func (p *Provider) client() *Client {
-	p.clientOnce.Do(func() {
-		username := p.Username
-		password := p.Password
-		ip := p.IP
-
-		if username == "" {
-			username = os.Getenv("OPENPROVIDER_USERNAME")
-		}
-
-		if password == "" {
-			password = os.Getenv("OPENPROVIDER_PASSWORD")
-		}
-
-		if ip == "" {
-			ip = os.Getenv("OPENPROVIDER_IP")
-		}
-
-		if ip == "" {
-			ip = "0.0.0.0"
-		}
-
-		p.apiClient = NewClientWithCredentials(username, password, ip, p.APIURL)
-	})
-
-	return p.apiClient
-}
 
 // ensureToken makes sure the client has a bearer token, logging in lazily when
 // username/password credentials are configured.
@@ -52,13 +24,16 @@ func (c *Client) ensureToken(ctx context.Context) error {
 
 	c.authMu.Lock()
 	defer c.authMu.Unlock()
-	if c.token != "" {
+	if c.token != "" && time.Now().Before(c.tokenRefreshAt) {
 		return nil
 	}
+	c.token = ""
+	c.tokenRefreshAt = time.Time{}
 
 	body := loginRequest{IP: c.IP, Password: c.Password, Username: c.Username}
 	var response apiResponse[loginData]
-	if err := c.doRequest(ctx, http.MethodPost, "/auth/login", body, &response); err != nil {
+	loginStartedAt := time.Now()
+	if err := c.doRequest(ctx, http.MethodPost, "/auth/login", body, &response, ""); err != nil {
 		return err
 	}
 
@@ -71,7 +46,17 @@ func (c *Client) ensureToken(ctx context.Context) error {
 	}
 
 	c.token = response.Data.Token
+	c.tokenRefreshAt = loginStartedAt.Add(tokenLifetime - tokenRefreshSkew)
 	return nil
+}
+
+func (c *Client) invalidateCredentialToken(token string) {
+	c.authMu.Lock()
+	defer c.authMu.Unlock()
+	if c.Username != "" && c.Password != "" && c.token == token {
+		c.token = ""
+		c.tokenRefreshAt = time.Time{}
+	}
 }
 
 func (c *Client) bearerToken() string {

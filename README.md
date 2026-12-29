@@ -1,7 +1,7 @@
-# OpenProvider for [`libdns`](https://github.com/libdns/libdns)
+# Openprovider for [`libdns`](https://github.com/libdns/libdns)
 
 This package implements the [libdns interfaces](https://github.com/libdns/libdns)
-for [OpenProvider](https://www.openprovider.com/), allowing you to manage DNS zones and records through OpenProvider's
+for [Openprovider](https://www.openprovider.com/), allowing you to manage DNS zones and records through Openprovider's
 API.
 
 ## Supported
@@ -17,44 +17,46 @@ Through libdns, the provider supports:
 Records are exchanged using libdns's concrete record types, including common types such as **A**, **AAAA**, **CNAME**,
 **MX**, **NS**, **PTR**, **SRV**, and **TXT**.
 
-OpenProvider returns fully qualified names, the provider converts them to libdns's zone relative names and back again.
-MX and SRV priorities are also converted between libdns record data and OpenProvider's separate priority field.
+Use zone-relative record names such as `www` for `www.example.com.` and `@` for the zone apex.
+MX and SRV priorities are also converted between libdns record data and Openprovider's separate priority field.
 
 ## Configuration
 
-Provider uses your OpenProvider account credentials, you'll need to enable API access in your OpenProvider account.
-([How to enable API access](https://support.openprovider.eu/hc/en-us/articles/360015453220-How-to-enable-API-access))
+[Enable API access](https://support.openprovider.eu/hc/en-us/articles/360015453220-How-to-enable-API-access)
+in your Openprovider account. Supply your username and password through the provider fields or environment variables.
+The provider logs in on demand and refreshes its token automatically.
 
-The provider fields are:
+| Field | Default | Purpose |
+|---|---|---|
+| `Username` | Required | Openprovider account username |
+| `Password` | Required | Openprovider account password |
+| `IP` | `0.0.0.0` | IP address sent during login |
+| `APIURL` | `https://api.openprovider.eu/v1` | HTTPS API endpoint |
+| `UserAgent` | `libdns_openprovider` | HTTP user agent |
+| `MaxAttempts` | `3` | Total attempts for reads and login (1–10). Set to 1 to disable transient retries. |
+| `TimeoutSeconds` | `30` | HTTP timeout per attempt in seconds |
 
-| Field      | Required | Description                                                              |
-|------------|----------|--------------------------------------------------------------------------|
-| `Username` | Yes      | OpenProvider account username.                                           |
-| `Password` | Yes      | OpenProvider account password.                                           |
-| `IP`       | No       | Source IP sent during login. Defaults to `0.0.0.0`.                      |
-| `APIURL`   | No       | API endpoint override. Defaults to `https://api.openprovider.eu/v1beta`. |
-
-The provider does not expose an API-token configuration field. It authenticates with the username and password, then
-keeps the token returned by OpenProvider inside its internal client.
+Zero selects the default for `MaxAttempts` and `TimeoutSeconds`. For direct API access, see the [client package](./client).
 
 ### Environment variables
 
-If the corresponding provider fields are empty, the provider reads:
+When the provider first initializes its client, it reads these process environment variables **only for empty fields**.
 
-| Variable                | Used for        | Default   |
-|-------------------------|-----------------|-----------|
-| `OPENPROVIDER_USERNAME` | Username        | —         |
-| `OPENPROVIDER_PASSWORD` | Password        | —         |
-| `OPENPROVIDER_IP`       | Login source IP | `0.0.0.0` |
+| Variable | Provider field |
+|---|---|
+| `OPENPROVIDER_USERNAME` | `Username` |
+| `OPENPROVIDER_PASSWORD` | `Password` |
+| `OPENPROVIDER_IP` | `IP` |
 
-This works with normal process environment variables, Docker or Kubernetes secrets, CI configuration, and `.env` files
-loaded by the application.
+Create a new provider to pick up configuration changes. If you use a `.env` file, load it before using the provider.
 
-**The provider itself does not read `.env` files, and credentials should not be committed to source control.
+The [live integration test](#live-integration-test) also reads `OPENPROVIDER_TEST_ZONE` and `OPENPROVIDER_API_URL`.
+In application code, pass the zone to each method and set `Provider.APIURL` directly to override the endpoint.
 
-## Example Usage
+## Example usage
 
-Create the provider with the required credentials.
+Set `OPENPROVIDER_USERNAME` and `OPENPROVIDER_PASSWORD` in the environment. Replace `example.com.` with a zone
+you control. This example adds an A record.
 
 ```go
 package main
@@ -70,10 +72,7 @@ import (
 )
 
 func main() {
-	provider := &openprovider.Provider{
-		Username: "your-openprovider-username",
-		Password: "your-openprovider-password",
-	}
+	provider := &openprovider.Provider{}
 	zone := "example.com."
 
 	added, err := provider.AppendRecords(context.Background(), zone, []libdns.Record{
@@ -94,26 +93,56 @@ See the [`_examples`](./_examples) directory for more examples, including listin
 
 ## Caveats
 
-- OpenProvider requires a minimum TTL of 600 seconds (10 minutes) for records. Attempts to create or update a record
-  with a lower TTL fail before the API request is sent.
-- `SetRecords` and `DeleteRecords` first read the zone and then submit a zone update. Operations are serialized for each
-  `Provider` instance, but separate provider instances or other clients can still race when modifying the same zone.
-- Authentication is lazy: the first DNS operation logs in and caches the returned token. Credentials and configuration
-  are therefore fixed for a provider after its first operation; create a new provider to use different values.
-- Requests are retried up to two times after the initial attempt for transport failures, HTTP 429 responses, and HTTP
-  5xx responses. Mutating operations may therefore be submitted more than once, so callers should use contexts and
-  record names carefully when handling failures.
+- **TTL** must be at least 600 seconds (10 minutes) when creating or updating records.
+- **Deletion** requires a name. An empty type, zero TTL or empty value acts as a wildcard.
+  For example, `libdns.TXT{Name: "www"}` deletes all TXT records at `www`.
+- **Concurrent changes** are serialized within one provider instance. Other clients can modify the zone
+  between the read and write steps of `SetRecords` and `DeleteRecords`.
+- **Failed writes** may have taken effect. Batch updates have no guaranteed rollback. Read the zone before
+  retrying. The provider only retries a write automatically after an HTTP 401 and successful reauthentication.
+- **DNSSEC** records may appear in `GetRecords`, but the provider does not manage DNSSEC.
+  Exclude provider-managed records from `SetRecords`.
 
-## Testing (live account only)
+## Testing
 
-`provider_test.go` contains an opt-in test for a real OpenProvider account. Run it with the account credentials and a
-zone that is safe to modify:
+### Offline tests
 
-```text
-OPENPROVIDER_USERNAME=your-username \
-OPENPROVIDER_PASSWORD=your-password \
-OPENPROVIDER_TEST_ZONE=your-zone.example go test -run '^TestProviderLive$' ./...
+Run `go test -skip TestProviderLive ./...` without credentials. The tests use local TLS servers.
+Add `-race` on systems with Go race detector support.
+
+### Live integration test
+
+Set `OPENPROVIDER_USERNAME`, `OPENPROVIDER_PASSWORD` and `OPENPROVIDER_TEST_ZONE` in the environment.
+Use an existing zone that is safe to modify. The test skips if any required variable is missing.
+
+```sh
+go test -count=1 -run '^TestProviderLive$' .
 ```
 
-The test creates a uniquely named TXT record in `OPENPROVIDER_TEST_ZONE`, updates it, verifies the result, and removes
-it during cleanup.
+The offline and live lifecycle tests exercise A, AAAA, MX and TXT records at both `host.<label>` and `*.<label>`.
+Each name has two TXT values. The tests list zones, append all ten records, then update and delete each group separately. After each change,
+they read the zone to verify that updating one TXT value preserves the other and that the other group is unaffected.
+
+The live test uses a unique label under `OPENPROVIDER_TEST_ZONE` and attempts cleanup on failure.
+It never writes a wildcard at the zone apex.
+
+### GitHub Actions
+
+**libdns - Openprovider CI** runs module checks, formatting, vet, offline tests and the race detector on Linux on every push and pull request.
+It uses the Go version in `go.mod` and requires no Openprovider secrets.
+
+For live testing, open **Settings → Secrets and variables → Actions**.
+Store the username and password as secrets and the other settings as repository variables.
+Use credentials scoped to a disposable DNS zone whenever possible.
+
+| Repository setting | Required | Purpose |
+|---|---|---|
+| `OPENPROVIDER_USERNAME` | Yes | API account username |
+| `OPENPROVIDER_PASSWORD` | Yes | API account password |
+| `OPENPROVIDER_TEST_ZONE` | Yes | Existing zone safe to modify |
+| `OPENPROVIDER_IP` | No | Login IP field, defaults to `0.0.0.0` |
+| `OPENPROVIDER_API_URL` | No | Trusted HTTPS API endpoint override. Leave unset for the standard endpoint. |
+
+Choose **Actions → libdns - Openprovider live integration test → Run workflow** and select the default branch.
+The manual job checks required settings and runs the live lifecycle test. Runs are serialized.
+If a runner is forcibly stopped, check for leftover records under labels beginning with `libdns-openprovider-test-`.

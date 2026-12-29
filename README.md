@@ -23,8 +23,21 @@ MX and SRV priorities are also converted between libdns record data and Openprov
 ## Configuration
 
 [Enable API access](https://support.openprovider.eu/hc/en-us/articles/360015453220-How-to-enable-API-access)
-in your Openprovider account. Supply your username and password through the provider fields or environment variables.
+in your Openprovider account. Pass credentials from your application directly to the provider.
 The provider logs in on demand and refreshes its token automatically.
+
+```go
+provider := &openprovider.Provider{
+	Username: username,
+	Password: password,
+}
+```
+
+For standalone API access, pass the same credentials to the [client package](./client) directly.
+
+```go
+api := client.NewClientWithCredentials(username, password, "0.0.0.0", "")
+```
 
 | Field | Default | Purpose |
 |---|---|---|
@@ -36,27 +49,12 @@ The provider logs in on demand and refreshes its token automatically.
 | `MaxAttempts` | `3` | Total attempts for reads and login (1–10). Set to 1 to disable transient retries. |
 | `TimeoutSeconds` | `30` | HTTP timeout per attempt in seconds |
 
-Zero selects the default for `MaxAttempts` and `TimeoutSeconds`. For direct API access, see the [client package](./client).
-
-### Environment variables
-
-When the provider first initializes its client, it reads these process environment variables **only for empty fields**.
-
-| Variable | Provider field |
-|---|---|
-| `OPENPROVIDER_USERNAME` | `Username` |
-| `OPENPROVIDER_PASSWORD` | `Password` |
-| `OPENPROVIDER_IP` | `IP` |
-
-Create a new provider to pick up configuration changes. If you use a `.env` file, load it before using the provider.
-
-The [live integration test](#live-integration-test) also reads `OPENPROVIDER_TEST_ZONE` and `OPENPROVIDER_API_URL`.
-In application code, pass the zone to each method and set `Provider.APIURL` directly to override the endpoint.
+Zero selects the default for `MaxAttempts` and `TimeoutSeconds`.
 
 ## Example usage
 
-Set `OPENPROVIDER_USERNAME` and `OPENPROVIDER_PASSWORD` in the environment. Replace `example.com.` with a zone
-you control. This example adds an A record.
+This example adds an A record. Replace the placeholders with credentials from your application
+and a zone you control. Keep real credentials out of source control.
 
 ```go
 package main
@@ -72,7 +70,10 @@ import (
 )
 
 func main() {
-	provider := &openprovider.Provider{}
+	provider := &openprovider.Provider{
+		Username: "your-username",
+		Password: "your-password",
+	}
 	zone := "example.com."
 
 	added, err := provider.AppendRecords(context.Background(), zone, []libdns.Record{
@@ -90,6 +91,35 @@ func main() {
 ```
 
 See the [`_examples`](./_examples) directory for more examples, including listing and modifying records.
+
+### Optional environment fallback
+
+On first use, the provider reads the process environment **only for empty fields**.
+If you use a `.env` file, load it into the environment with your shell or application first.
+The provider does not load the file automatically.
+
+```dotenv
+OPENPROVIDER_USERNAME=your-username
+OPENPROVIDER_PASSWORD=your-password
+OPENPROVIDER_IP=0.0.0.0
+```
+
+Use `&openprovider.Provider{}` to read all three values from the environment, or set individual fields
+to override them. For example, this supplies the username directly and reads the password and optional IP
+from the environment.
+
+```go
+provider := &openprovider.Provider{Username: username}
+```
+
+If the username, password, or both are still empty after the environment fallback, the first operation
+that needs API access fails before sending any HTTP request. The error includes
+`openprovider: username and password are required`.
+
+Create a new provider to pick up configuration changes. The standalone client has no environment fallback.
+
+The [live integration test](#live-integration-test) also reads `OPENPROVIDER_TEST_ZONE` and `OPENPROVIDER_API_URL`.
+In application code, pass the zone to each method and set `Provider.APIURL` directly to override the endpoint.
 
 ## Caveats
 

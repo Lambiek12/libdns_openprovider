@@ -1,9 +1,10 @@
 // records demonstrates listing, reading, creating, updating, and deleting
 // A, CNAME, MX, and wildcard A records with Openprovider.
 //
-// Set OPENPROVIDER_USERNAME and OPENPROVIDER_PASSWORD in the environment.
-// The provider also reads OPENPROVIDER_IP if set. Replace the zone constant
-// with a zone you control that is safe to modify, then run
+// Pass your application's credentials to run. Leave either argument empty
+// to use OPENPROVIDER_USERNAME or OPENPROVIDER_PASSWORD for that field.
+// If using a .env file, load it into the environment before starting.
+// Replace zone with a zone you control that is safe to modify, then run
 //
 //	go run ./_examples/records
 package main
@@ -29,16 +30,20 @@ const (
 )
 
 func main() {
-	if err := run(); err != nil {
+	const username, password = "", "" // Supply credentials here or use the environment fallback.
+	if err := run(username, password); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run() error {
+func run(username, password string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 
-	provider := &openprovider.Provider{}
+	provider := &openprovider.Provider{
+		Username: username,
+		Password: password,
+	}
 
 	// List records and zones before mutating anything.
 	zones, err := provider.ListZones(ctx)

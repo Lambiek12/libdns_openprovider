@@ -58,7 +58,129 @@ func TestProviderGetRecords(t *testing.T) {
 	}
 }
 
+func TestProviderCredentialPrecedence(t *testing.T) {
+	t.Setenv("OPENPROVIDER_USERNAME", "env-user")
+	t.Setenv("OPENPROVIDER_PASSWORD", "env-pass")
+	t.Setenv("OPENPROVIDER_IP", "192.0.2.1")
+
+	tests := []struct {
+		name     string
+		provider *Provider
+		wantUser string
+		wantPass string
+		wantIP   string
+	}{
+		{
+			name:     "explicit fields override environment",
+			provider: &Provider{Username: "user", Password: "pass", IP: "192.0.2.2"},
+			wantUser: "user",
+			wantPass: "pass",
+			wantIP:   "192.0.2.2",
+		},
+		{
+			name:     "empty fields use environment",
+			provider: &Provider{},
+			wantUser: "env-user",
+			wantPass: "env-pass",
+			wantIP:   "192.0.2.1",
+		},
+		{
+			name:     "explicit username with environment password",
+			provider: &Provider{Username: "user"},
+			wantUser: "user",
+			wantPass: "env-pass",
+			wantIP:   "192.0.2.1",
+		},
+		{
+			name:     "environment username with explicit password",
+			provider: &Provider{Password: "pass", IP: "192.0.2.2"},
+			wantUser: "env-user",
+			wantPass: "pass",
+			wantIP:   "192.0.2.2",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := tt.provider.client().(*client.Client)
+			if c.Username != tt.wantUser {
+				t.Errorf("username = %q, want %q", c.Username, tt.wantUser)
+			}
+			if c.Password != tt.wantPass {
+				t.Error("password did not match the expected source")
+			}
+			if c.IP != tt.wantIP {
+				t.Errorf("IP = %q, want %q", c.IP, tt.wantIP)
+			}
+		})
+	}
+}
+
+func TestProviderReadsEnvironmentOncePerInstance(t *testing.T) {
+	checkConfig := func(p *Provider, username, password, ip string) {
+		t.Helper()
+		c := p.client().(*client.Client)
+		if c.Username != username {
+			t.Errorf("username = %q, want %q", c.Username, username)
+		}
+		if c.Password != password {
+			t.Error("unexpected password")
+		}
+		if c.IP != ip {
+			t.Errorf("IP = %q, want %q", c.IP, ip)
+		}
+	}
+
+	t.Setenv("OPENPROVIDER_USERNAME", "first-user")
+	t.Setenv("OPENPROVIDER_PASSWORD", "first-pass")
+	t.Setenv("OPENPROVIDER_IP", "192.0.2.1")
+	original := &Provider{}
+	checkConfig(original, "first-user", "first-pass", "192.0.2.1")
+
+	t.Setenv("OPENPROVIDER_USERNAME", "second-user")
+	t.Setenv("OPENPROVIDER_PASSWORD", "second-pass")
+	t.Setenv("OPENPROVIDER_IP", "192.0.2.2")
+	checkConfig(original, "first-user", "first-pass", "192.0.2.1")
+	checkConfig(&Provider{}, "second-user", "second-pass", "192.0.2.2")
+}
+
+func TestProviderMissingCredentials(t *testing.T) {
+	t.Setenv("OPENPROVIDER_USERNAME", "")
+	t.Setenv("OPENPROVIDER_PASSWORD", "")
+
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request without credentials: %s %s", r.Method, r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	tests := []struct {
+		name     string
+		username string
+		password string
+	}{
+		{name: "missing both"},
+		{name: "missing username", password: "pass"},
+		{name: "missing password", username: "user"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &Provider{Username: tt.username, Password: tt.password, APIURL: server.URL}
+			p.client().(*client.Client).HTTPClient = server.Client()
+
+			_, err := p.ListZones(context.Background())
+			const want = "openprovider: username and password are required"
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Fatalf("ListZones error = %v, want error containing %q", err, want)
+			}
+		})
+	}
+}
+
 func TestProviderLogsInWithCredentials(t *testing.T) {
+	t.Setenv("OPENPROVIDER_IP", "")
+
 	var loginCalls atomic.Int32
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
